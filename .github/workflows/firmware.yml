@@ -37,3 +37,12 @@ jobs:
       - name: Build dock
         working-directory: firmware/dock
         run: make CH32FUN="${RUNNER_TEMP}/ch32v003fun/ch32fun"
+      - name: Upload dock binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dock-firmware
+          if-no-files-found: error
+          path: |
+            firmware/dock/dock.elf
+            firmware/dock/dock.bin
+            firmware/dock/dock.hex

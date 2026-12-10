@@ -1,144 +1,197 @@
 #include "ch32fun.h"
+#include "config.h"
 #include "pins.h"
 
 /*
- * Stand v2. MODE (PC2) cycles the LED-ring pattern. QI (PC3) toggles QI_EN
- * (PC4), which is the only enable for 5 V to the external Qi transmitter.
- * D2 (PC1) is on while that enable is on. The ring data pin is PC5, not the
- * SPI MOSI pin the stock ch32fun demo uses, so the bits are sent directly.
+ * Stand v2.
+ *
+ * Qi power (PC4, QI_EN) is on at boot. The load switch defaults off in
+ * hardware (R7 holds Q3's gate down) until this pin goes high. CHARGE (PC3)
+ * toggles it. The green LED (PC1) is solid while Qi is on, blinks slowly
+ * while it is off, and double-flashes once at boot.
+ *
+ * MODE (PC2) cycles the optional WS2812 ring: off, warm white, dim, off.
+ * The mode lives in RAM and is forgotten on power loss. Holding MODE turns
+ * Qi off and the ring off.
+ *
+ * PC5 is not the SPI MOSI pin, so the ring is sent with ch32fun's GPIO
+ * bit-bang (extralibs/ws2812b_simple.h), which is timed for the 48 MHz HSI
+ * PLL clock set in funconfig.h. The board runs with J3 empty.
  */
 
-static uint8_t s_mode;
-static uint8_t s_qi;
-static uint16_t s_frame;
+#define WS2812BSIMPLE_IMPLEMENTATION
+#include "ws2812b_simple.h"
 
-static void pin_high(uint32_t pin)
+static uint8_t qi_on;
+static uint8_t ring_mode;
+static uint8_t ring_dirty;
+static uint16_t blink_ms;
+
+static uint8_t mode_stable;
+static uint8_t mode_count;
+static uint16_t mode_held;
+static uint8_t mode_ate_long;
+static uint8_t mode_tracking; /* set on a fresh press, so a held-at-boot button is ignored */
+
+static uint8_t charge_stable;
+static uint8_t charge_count;
+
+static void qi_apply(void)
 {
-    funDigitalWrite(pin, FUN_HIGH);
+	funDigitalWrite(DOCK_QI_EN, qi_on ? FUN_HIGH : FUN_LOW);
+	/* Enter the slow blink on its dark half, so "off" is obvious. */
+	if (!qi_on) {
+		blink_ms = DOCK_SLOW_ON_MS;
+	}
 }
 
-static void pin_low(uint32_t pin)
+static void all_off(void)
 {
-    funDigitalWrite(pin, FUN_LOW);
+	qi_on = 0;
+	ring_mode = DOCK_RING_OFF;
+	ring_dirty = 1;
+	qi_apply();
 }
 
-static void ws_bit(int one)
+static void ring_show(void)
 {
-    GPIOC->BSHR = 1 << 5;
-    if (one) {
-        ADD_N_NOPS(20);
-        GPIOC->BSHR = 1 << (16 + 5);
-        ADD_N_NOPS(8);
-    } else {
-        ADD_N_NOPS(6);
-        GPIOC->BSHR = 1 << (16 + 5);
-        ADD_N_NOPS(16);
-    }
+	static uint8_t px[DOCK_RING_LEDS * 3];
+	uint8_t g = 0;
+	uint8_t r = 0;
+	uint8_t b = 0;
+	int i;
+
+	if (ring_mode == DOCK_RING_WARM) {
+		g = DOCK_WARM_G;
+		r = DOCK_WARM_R;
+		b = DOCK_WARM_B;
+	} else if (ring_mode == DOCK_RING_DIM) {
+		g = DOCK_DIM_G;
+		r = DOCK_DIM_R;
+		b = DOCK_DIM_B;
+	}
+
+	for (i = 0; i < DOCK_RING_LEDS; i++) {
+		px[i * 3] = g;
+		px[i * 3 + 1] = r;
+		px[i * 3 + 2] = b;
+	}
+
+	/* Bit index inside port C. DOCK_LED_DIN is ch32fun's packed pin number. */
+	WS2812BSimpleSend(GPIOC, DOCK_LED_DIN & 0xf, px, (int)sizeof(px));
+	ring_dirty = 0;
 }
 
-static void ws_show(const uint8_t *grb, int leds)
+static void boot_blink(void)
 {
-    __asm__ volatile("csrci mstatus, 8");
-    for (int i = 0; i < leds * 3; i++) {
-        for (int bit = 7; bit >= 0; bit--) {
-            ws_bit((grb[i] >> bit) & 1);
-        }
-    }
-    __asm__ volatile("csrsi mstatus, 8");
-    Delay_Us(80);
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		funDigitalWrite(DOCK_LED_STATUS, FUN_HIGH);
+		Delay_Ms(DOCK_BOOT_ON_MS);
+		funDigitalWrite(DOCK_LED_STATUS, FUN_LOW);
+		Delay_Ms(DOCK_BOOT_GAP_MS);
+	}
 }
 
-static void render(void)
+static void status_led(void)
 {
-    uint8_t px[DOCK_RING_LEDS * 3];
-    for (int i = 0; i < DOCK_RING_LEDS * 3; i++) {
-        px[i] = 0;
-    }
-    uint8_t level = (uint8_t)(8 + (s_frame & 31));
-    if ((s_frame & 63) >= 32) {
-        level = (uint8_t)(40 - (s_frame & 31));
-    }
-    for (int i = 0; i < DOCK_RING_LEDS; i++) {
-        uint8_t g = 0, r = 0, b = 0;
-        if (s_mode == 1) {
-            r = 24;
-            g = 10;
-        } else if (s_mode == 2) {
-            r = level;
-            g = level;
-            b = (uint8_t)(level / 2);
-        } else if (s_mode == 3) {
-            if (i == (int)((s_frame / 4) % DOCK_RING_LEDS)) {
-                r = 30;
-                g = 16;
-            }
-        } else if (s_mode == 4) {
-            r = 18;
-            g = 18;
-            b = 18;
-        }
-        px[i * 3] = g;
-        px[i * 3 + 1] = r;
-        px[i * 3 + 2] = b;
-    }
-    ws_show(px, DOCK_RING_LEDS);
+	if (qi_on) {
+		funDigitalWrite(DOCK_LED_STATUS, FUN_HIGH);
+		return;
+	}
+	funDigitalWrite(DOCK_LED_STATUS, blink_ms < DOCK_SLOW_ON_MS ? FUN_HIGH : FUN_LOW);
+	blink_ms = (uint16_t)(blink_ms + DOCK_TICK_MS);
+	if (blink_ms >= (DOCK_SLOW_ON_MS + DOCK_SLOW_OFF_MS)) {
+		blink_ms = 0;
+	}
 }
 
-static void apply_qi(void)
+/* Press is a debounced fall to GND. Release is the matching rise. */
+static void poll_mode(void)
 {
-    if (s_qi) {
-        pin_high(DOCK_QI_EN);
-        pin_high(DOCK_LED_STATUS);
-    } else {
-        pin_low(DOCK_QI_EN);
-        pin_low(DOCK_LED_STATUS);
-    }
+	uint8_t now = (uint8_t)funDigitalRead(DOCK_BTN_MODE);
+
+	if (now == mode_stable) {
+		mode_count = 0;
+	} else if (++mode_count >= DOCK_DEBOUNCE_TICKS) {
+		mode_stable = now;
+		mode_count = 0;
+		if (now == 0) {
+			mode_held = 0;
+			mode_ate_long = 0;
+			mode_tracking = 1;
+		} else {
+			if (mode_tracking && !mode_ate_long) {
+				ring_mode = (uint8_t)((ring_mode + 1) % DOCK_RING_MODES);
+				ring_dirty = 1;
+			}
+			mode_tracking = 0;
+		}
+	}
+
+	if (mode_tracking && mode_stable == 0 && !mode_ate_long) {
+		mode_held = (uint16_t)(mode_held + DOCK_TICK_MS);
+		if (mode_held >= DOCK_LONG_PRESS_MS) {
+			all_off();
+			mode_ate_long = 1;
+		}
+	}
+}
+
+static void poll_charge(void)
+{
+	uint8_t now = (uint8_t)funDigitalRead(DOCK_BTN_QI);
+
+	if (now == charge_stable) {
+		charge_count = 0;
+	} else if (++charge_count >= DOCK_DEBOUNCE_TICKS) {
+		charge_stable = now;
+		charge_count = 0;
+		if (now == 0) {
+			qi_on ^= 1;
+			qi_apply();
+		}
+	}
 }
 
 int main(void)
 {
-    SystemInit();
-    funGpioInitAll();
+	SystemInit();
+	funGpioInitAll();
 
-    funPinMode(DOCK_LED_STATUS, GPIO_Speed_10MHz | GPIO_CNF_OUT_PP);
-    funPinMode(DOCK_QI_EN, GPIO_Speed_10MHz | GPIO_CNF_OUT_PP);
-    funPinMode(DOCK_LED_DIN, GPIO_Speed_10MHz | GPIO_CNF_OUT_PP);
-    funPinMode(DOCK_BTN_MODE, GPIO_CNF_IN_PUPD);
-    funPinMode(DOCK_BTN_QI, GPIO_CNF_IN_PUPD);
-    pin_high(DOCK_BTN_MODE);
-    pin_high(DOCK_BTN_QI);
-    pin_low(DOCK_LED_DIN);
-    apply_qi();
+	funPinMode(DOCK_LED_STATUS, GPIO_Speed_10MHz | GPIO_CNF_OUT_PP);
+	funPinMode(DOCK_QI_EN, GPIO_Speed_10MHz | GPIO_CNF_OUT_PP);
+	funPinMode(DOCK_LED_DIN, GPIO_Speed_10MHz | GPIO_CNF_OUT_PP);
+	funPinMode(DOCK_BTN_MODE, GPIO_CNF_IN_PUPD);
+	funPinMode(DOCK_BTN_QI, GPIO_CNF_IN_PUPD);
 
-    uint8_t mode_level = 1;
-    uint8_t qi_level = 1;
-    uint8_t mode_count = 0;
-    uint8_t qi_count = 0;
+	/* ODR = 1 selects the pull-up on a CNF_IN_PUPD pin. */
+	funDigitalWrite(DOCK_BTN_MODE, FUN_HIGH);
+	funDigitalWrite(DOCK_BTN_QI, FUN_HIGH);
+	funDigitalWrite(DOCK_LED_DIN, FUN_LOW);
 
-    while (1) {
-        uint8_t mode_now = (uint8_t)funDigitalRead(DOCK_BTN_MODE);
-        uint8_t qi_now = (uint8_t)funDigitalRead(DOCK_BTN_QI);
-        if (mode_now == mode_level) {
-            mode_count = 0;
-        } else if (++mode_count >= 3) {
-            mode_level = mode_now;
-            mode_count = 0;
-            if (mode_now == 0) {
-                s_mode = (uint8_t)((s_mode + 1) % 5);
-            }
-        }
-        if (qi_now == qi_level) {
-            qi_count = 0;
-        } else if (++qi_count >= 3) {
-            qi_level = qi_now;
-            qi_count = 0;
-            if (qi_now == 0) {
-                s_qi ^= 1;
-                apply_qi();
-            }
-        }
-        render();
-        s_frame++;
-        Delay_Ms(16);
-    }
+	qi_on = 1;
+	ring_mode = DOCK_RING_OFF;
+	qi_apply();
+	ring_show();
+	boot_blink();
+
+	/*
+	 * Seed from the pins after the blink. A button already held down is
+	 * the resting state, so it does not toggle Qi or start a long press
+	 * until it is released and pressed again.
+	 */
+	mode_stable = (uint8_t)funDigitalRead(DOCK_BTN_MODE);
+	charge_stable = (uint8_t)funDigitalRead(DOCK_BTN_QI);
+
+	while (1) {
+		poll_mode();
+		poll_charge();
+		if (ring_dirty) {
+			ring_show();
+		}
+		status_led();
+		Delay_Ms(DOCK_TICK_MS);
+	}
 }
