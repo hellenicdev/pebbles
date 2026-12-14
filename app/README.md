@@ -2,7 +2,7 @@
 
 The first launch is a short introduction, then setup. After that there are two places in the bar at the bottom: Home and Settings. Home shows the pebble and the people in the group, and whether they are quiet or awake. A touch is sent only from the pebble, never from this app. Settings holds the colour, quiet hours, battery and pairing, the group, occasion glows, Wi-Fi, crash reports, and app updates. A group can hold anywhere from one person to five.
 
-Pair writes version-1 JSON to service `5b1a8c10-6e2d-4a7f-9c31-0d4e5f6a7b80`, characteristic `5b1a8c11-6e2d-4a7f-9c31-0d4e5f6a7b80`: colour, quiet hours, the names you added, and up to five Wi-Fi networks. There is no PIN yet. This source is 0.6.1. The published 0.3.0 APK is the earlier version.
+Pair writes version-1 JSON to service `5b1a8c10-6e2d-4a7f-9c31-0d4e5f6a7b80`, characteristic `5b1a8c11-6e2d-4a7f-9c31-0d4e5f6a7b80`: colour, quiet hours, the names you added, and up to five Wi-Fi networks. There is no PIN yet. This source is 0.6.1, the same as the latest published APK.
 
 Open `app/` in Android Studio, or from this directory:
 
