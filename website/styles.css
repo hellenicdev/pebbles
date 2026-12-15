@@ -886,3 +886,31 @@ h3 {
     transform: none;
   }
 }
+
+.pcb-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0.6rem;
+  margin-top: 0.9rem;
+}
+
+.pcb-gallery figure {
+  margin: 0;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.pcb-gallery img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+@media (min-width: 48rem) {
+  .pcb-gallery {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
